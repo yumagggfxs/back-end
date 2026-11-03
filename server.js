@@ -21,7 +21,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 10000;
 
 const DATABASE_URL =
-    String(process.env.DATABASE_URL || "postgresql://bmj_itv9_user:TVbRRuZIUlXNE6ek4hoLH3nDivmIlgJI@dpg-davnrlid0e5s738ne660-a.oregon-postgres.render.com/bmj_itv9").trim();
+    String(process.env.DATABASE_URL || "postgresql://md_52if_user:fIRX2AxKIsl6HT7GuVYBxb3XaVIduQsn@dpg-dbktqfegekts73f56gm0-a.oregon-postgres.render.com/md_52if").trim();
 
 const ADMIN_EMAIL =
     String(
@@ -1604,7 +1604,927 @@ async function ensureCelestineCompleted() {
     }
 
 }
+/* ============================================================
+   API DE GESTION DES SONDAGES
+   BMJ SERVICE
+   PostgreSQL
+============================================================ */
 
+const SURVEY_STATUSES = [
+    "draft",
+    "published",
+    "paused",
+    "completed",
+    "archived"
+];
+
+let surveyDatabaseReady = false;
+let surveyDatabasePromise = null;
+
+
+/* ============================================================
+   INITIALISATION DES TABLES SONDAGES
+============================================================ */
+
+async function ensureSurveyDatabase() {
+
+    if (surveyDatabaseReady) {
+        return;
+    }
+
+    if (surveyDatabasePromise) {
+        return surveyDatabasePromise;
+    }
+
+    surveyDatabasePromise = (async () => {
+
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS surveys (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                reward_cdf NUMERIC(14, 2) NOT NULL DEFAULT 0,
+                duration_minutes INTEGER NOT NULL DEFAULT 0,
+                questions JSONB NOT NULL DEFAULT '[]'::jsonb,
+                status TEXT NOT NULL DEFAULT 'draft',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                published_at TIMESTAMP NULL
+            )
+        `);
+
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS survey_participations (
+                id SERIAL PRIMARY KEY,
+                survey_id INTEGER NOT NULL
+                    REFERENCES surveys(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL
+                    REFERENCES users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                answers JSONB NOT NULL DEFAULT '[]'::jsonb,
+                reward_cdf NUMERIC(14, 2) NOT NULL DEFAULT 0,
+                started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP NULL,
+                UNIQUE (survey_id, user_id)
+            )
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS
+            idx_surveys_status
+            ON surveys(status)
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS
+            idx_survey_participations_survey
+            ON survey_participations(survey_id)
+        `);
+
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS
+            idx_survey_participations_user
+            ON survey_participations(user_id)
+        `);
+
+        surveyDatabaseReady = true;
+
+        console.log("[SURVEYS] Tables initialisées.");
+
+    })();
+
+    try {
+
+        await surveyDatabasePromise;
+
+    } catch (error) {
+
+        surveyDatabasePromise = null;
+
+        console.error(
+            "[SURVEYS DATABASE]",
+            error.message
+        );
+
+        throw error;
+    }
+}
+
+
+/* ============================================================
+   VALIDATION DES DONNÉES D'UN SONDAGE
+============================================================ */
+
+function validateSurveyData(data, partial = false) {
+
+    const errors = [];
+
+    if (!partial || data.title !== undefined) {
+
+        if (
+            typeof data.title !== "string" ||
+            !data.title.trim()
+        ) {
+            errors.push("Le titre du sondage est obligatoire.");
+        }
+    }
+
+    if (!partial || data.description !== undefined) {
+
+        if (
+            typeof data.description !== "string" ||
+            !data.description.trim()
+        ) {
+            errors.push("La description du sondage est obligatoire.");
+        }
+    }
+
+    if (data.reward_cdf !== undefined) {
+
+        const reward = Number(data.reward_cdf);
+
+        if (
+            !Number.isFinite(reward) ||
+            reward < 0
+        ) {
+            errors.push("La récompense doit être un montant positif.");
+        }
+    } else if (!partial) {
+
+        errors.push("La récompense du sondage est obligatoire.");
+    }
+
+    if (data.duration_minutes !== undefined) {
+
+        const duration = Number(data.duration_minutes);
+
+        if (
+            !Number.isInteger(duration) ||
+            duration < 0
+        ) {
+            errors.push("La durée doit être un nombre entier positif.");
+        }
+    }
+
+    if (data.questions !== undefined) {
+
+        if (!Array.isArray(data.questions)) {
+            errors.push("Les questions doivent être envoyées sous forme de tableau.");
+        }
+    } else if (!partial) {
+
+        errors.push("Le tableau des questions est obligatoire.");
+    }
+
+    return errors;
+}
+
+
+/* ============================================================
+   CONNEXION ADMINISTRATEUR
+============================================================ */
+
+app.post(
+    "/api/admin/login",
+    async (req, res) => {
+
+        try {
+
+            const email = clean(req.body.email).toLowerCase();
+            const password = String(req.body.password || "");
+
+            if (!email || !password) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Email et mot de passe obligatoires."
+                });
+            }
+
+            if (
+                email !== String(ADMIN_EMAIL).toLowerCase() ||
+                password !== String(ADMIN_PASSWORD)
+            ) {
+
+                return res.status(401).json({
+                    success: false,
+                    message: "Identifiants administrateur incorrects."
+                });
+            }
+
+            const token = createToken();
+
+            adminTokens.set(tokenHash(token), {
+                email,
+                createdAt: Date.now()
+            });
+
+            return res.json({
+                success: true,
+                message: "Connexion administrateur réussie.",
+                token,
+                admin: {
+                    email
+                }
+            });
+
+        } catch (error) {
+
+            console.error("[SURVEY ADMIN LOGIN]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Erreur pendant la connexion."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   DÉCONNEXION ADMINISTRATEUR
+============================================================ */
+
+app.post(
+    "/api/admin/logout",
+    adminAuth,
+    (req, res) => {
+
+        const token = req.adminToken;
+
+        if (token) {
+            adminTokens.delete(tokenHash(token));
+        }
+
+        return res.json({
+            success: true,
+            message: "Déconnexion réussie."
+        });
+    }
+);
+
+
+/* ============================================================
+   LISTE ADMINISTRATEUR DES SONDAGES
+============================================================ */
+
+app.get(
+    "/api/admin/surveys",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const result = await pool.query(`
+                SELECT
+                    s.*,
+                    COUNT(p.id)::INTEGER AS total_participations,
+                    COUNT(p.id) FILTER (
+                        WHERE p.status = 'completed'
+                    )::INTEGER AS completed_participations
+                FROM surveys s
+                LEFT JOIN survey_participations p
+                    ON p.survey_id = s.id
+                GROUP BY s.id
+                ORDER BY s.created_at DESC
+            `);
+
+            return res.json({
+                success: true,
+                surveys: result.rows
+            });
+
+        } catch (error) {
+
+            console.error("[ADMIN SURVEYS]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de récupérer les sondages."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   CRÉER UN NOUVEAU SONDAGE
+============================================================ */
+
+app.post(
+    "/api/admin/surveys",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const errors = validateSurveyData(req.body);
+
+            if (errors.length) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: errors[0],
+                    errors
+                });
+            }
+
+            const title = clean(req.body.title);
+            const description = clean(req.body.description);
+            const reward = Number(req.body.reward_cdf);
+            const duration = Number(req.body.duration_minutes);
+            const questions = req.body.questions;
+
+            const result = await pool.query(
+                `
+                INSERT INTO surveys (
+                    title,
+                    description,
+                    reward_cdf,
+                    duration_minutes,
+                    questions,
+                    status
+                )
+                VALUES ($1, $2, $3, $4, $5, 'draft')
+                RETURNING *
+                `,
+                [
+                    title,
+                    description,
+                    reward,
+                    duration,
+                    JSON.stringify(questions)
+                ]
+            );
+
+            await safeLogAdminAction(
+                null,
+                "CREATE_SURVEY",
+                {
+                    survey_id: result.rows[0].id,
+                    title
+                }
+            );
+
+            return res.status(201).json({
+                success: true,
+                message: "Sondage créé avec succès.",
+                survey: result.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[CREATE SURVEY]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de créer le sondage."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   DÉTAIL D'UN SONDAGE POUR L'ADMIN
+============================================================ */
+
+app.get(
+    "/api/admin/surveys/:id",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const id = Number(req.params.id);
+
+            if (!Number.isInteger(id) || id <= 0) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Identifiant du sondage invalide."
+                });
+            }
+
+            const result = await pool.query(
+                `
+                SELECT *
+                FROM surveys
+                WHERE id = $1
+                `,
+                [id]
+            );
+
+            if (!result.rows.length) {
+
+                return res.status(404).json({
+                    success: false,
+                    message: "Sondage introuvable."
+                });
+            }
+
+            return res.json({
+                success: true,
+                survey: result.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[SURVEY DETAIL]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de récupérer ce sondage."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   MODIFIER UN SONDAGE
+============================================================ */
+
+app.patch(
+    "/api/admin/surveys/:id",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const id = Number(req.params.id);
+
+            if (!Number.isInteger(id) || id <= 0) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Identifiant du sondage invalide."
+                });
+            }
+
+            const errors = validateSurveyData(req.body, true);
+
+            if (errors.length) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: errors[0],
+                    errors
+                });
+            }
+
+            const existing = await pool.query(
+                "SELECT * FROM surveys WHERE id = $1",
+                [id]
+            );
+
+            if (!existing.rows.length) {
+
+                return res.status(404).json({
+                    success: false,
+                    message: "Sondage introuvable."
+                });
+            }
+
+            const current = existing.rows[0];
+
+            const title =
+                req.body.title !== undefined
+                    ? clean(req.body.title)
+                    : current.title;
+
+            const description =
+                req.body.description !== undefined
+                    ? clean(req.body.description)
+                    : current.description;
+
+            const reward =
+                req.body.reward_cdf !== undefined
+                    ? Number(req.body.reward_cdf)
+                    : Number(current.reward_cdf);
+
+            const duration =
+                req.body.duration_minutes !== undefined
+                    ? Number(req.body.duration_minutes)
+                    : current.duration_minutes;
+
+            const questions =
+                req.body.questions !== undefined
+                    ? req.body.questions
+                    : current.questions;
+
+            const result = await pool.query(
+                `
+                UPDATE surveys
+                SET
+                    title = $1,
+                    description = $2,
+                    reward_cdf = $3,
+                    duration_minutes = $4,
+                    questions = $5,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = $6
+                RETURNING *
+                `,
+                [
+                    title,
+                    description,
+                    reward,
+                    duration,
+                    JSON.stringify(questions),
+                    id
+                ]
+            );
+
+            await safeLogAdminAction(
+                null,
+                "UPDATE_SURVEY",
+                {
+                    survey_id: id
+                }
+            );
+
+            return res.json({
+                success: true,
+                message: "Sondage modifié avec succès.",
+                survey: result.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[UPDATE SURVEY]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de modifier le sondage."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   CHANGER LE STATUT D'UN SONDAGE
+============================================================ */
+
+app.patch(
+    "/api/admin/surveys/:id/status",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const id = Number(req.params.id);
+            const status = clean(req.body.status).toLowerCase();
+
+            if (!Number.isInteger(id) || id <= 0) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Identifiant du sondage invalide."
+                });
+            }
+
+            if (!SURVEY_STATUSES.includes(status)) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Statut du sondage invalide."
+                });
+            }
+
+            const result = await pool.query(
+                `
+                UPDATE surveys
+                SET
+                    status = $1,
+                    published_at = CASE
+                        WHEN $1 = 'published'
+                            THEN COALESCE(published_at, CURRENT_TIMESTAMP)
+                        ELSE published_at
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = $2
+                RETURNING *
+                `,
+                [status, id]
+            );
+
+            if (!result.rows.length) {
+
+                return res.status(404).json({
+                    success: false,
+                    message: "Sondage introuvable."
+                });
+            }
+
+            await safeLogAdminAction(
+                null,
+                "CHANGE_SURVEY_STATUS",
+                {
+                    survey_id: id,
+                    status
+                }
+            );
+
+            return res.json({
+                success: true,
+                message: "Statut du sondage mis à jour.",
+                survey: result.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[SURVEY STATUS]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de modifier le statut."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   ARCHIVER UN SONDAGE
+============================================================ */
+
+app.delete(
+    "/api/admin/surveys/:id",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const id = Number(req.params.id);
+
+            if (!Number.isInteger(id) || id <= 0) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Identifiant du sondage invalide."
+                });
+            }
+
+            const result = await pool.query(
+                `
+                UPDATE surveys
+                SET
+                    status = 'archived',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = $1
+                RETURNING id, title, status
+                `,
+                [id]
+            );
+
+            if (!result.rows.length) {
+
+                return res.status(404).json({
+                    success: false,
+                    message: "Sondage introuvable."
+                });
+            }
+
+            await safeLogAdminAction(
+                null,
+                "ARCHIVE_SURVEY",
+                {
+                    survey_id: id
+                }
+            );
+
+            return res.json({
+                success: true,
+                message: "Sondage archivé avec succès.",
+                survey: result.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[ARCHIVE SURVEY]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible d'archiver le sondage."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   LISTE PUBLIQUE DES SONDAGES PUBLIÉS
+============================================================ */
+
+app.get(
+    "/api/surveys",
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const result = await pool.query(`
+                SELECT
+                    id,
+                    title,
+                    description,
+                    reward_cdf,
+                    duration_minutes,
+                    questions,
+                    published_at
+                FROM surveys
+                WHERE status = 'published'
+                ORDER BY published_at DESC NULLS LAST
+            `);
+
+            return res.json({
+                success: true,
+                surveys: result.rows
+            });
+
+        } catch (error) {
+
+            console.error("[PUBLIC SURVEYS]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de récupérer les sondages."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   PARTICIPATIONS D'UN SONDAGE
+============================================================ */
+
+app.get(
+    "/api/admin/surveys/:id/participations",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const id = Number(req.params.id);
+
+            if (!Number.isInteger(id) || id <= 0) {
+
+                return res.status(400).json({
+                    success: false,
+                    message: "Identifiant du sondage invalide."
+                });
+            }
+
+            const survey = await pool.query(
+                "SELECT id, title FROM surveys WHERE id = $1",
+                [id]
+            );
+
+            if (!survey.rows.length) {
+
+                return res.status(404).json({
+                    success: false,
+                    message: "Sondage introuvable."
+                });
+            }
+
+            const result = await pool.query(
+                `
+                SELECT
+                    p.id,
+                    p.survey_id,
+                    p.user_id,
+                    p.status,
+                    p.answers,
+                    p.reward_cdf,
+                    p.started_at,
+                    p.completed_at,
+                    u.nom,
+                    u.email
+                FROM survey_participations p
+                LEFT JOIN users u
+                    ON u.id = p.user_id
+                WHERE p.survey_id = $1
+                ORDER BY p.started_at DESC
+                `,
+                [id]
+            );
+
+            return res.json({
+                success: true,
+                survey: survey.rows[0],
+                total: result.rows.length,
+                participations: result.rows
+            });
+
+        } catch (error) {
+
+            console.error("[SURVEY PARTICIPATIONS]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de récupérer les participations."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   STATISTIQUES GÉNÉRALES DES SONDAGES
+============================================================ */
+
+app.get(
+    "/api/admin/survey-stats",
+    adminAuth,
+    async (req, res) => {
+
+        try {
+
+            await ensureSurveyDatabase();
+
+            const result = await pool.query(`
+                SELECT
+                    COUNT(*)::INTEGER AS total_surveys,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'draft'
+                    )::INTEGER AS draft_surveys,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'published'
+                    )::INTEGER AS active_surveys,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'paused'
+                    )::INTEGER AS paused_surveys,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'completed'
+                    )::INTEGER AS completed_surveys,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'archived'
+                    )::INTEGER AS archived_surveys
+
+                FROM surveys
+            `);
+
+            const participationResult = await pool.query(`
+                SELECT
+                    COUNT(*)::INTEGER AS total_participations,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'completed'
+                    )::INTEGER AS completed_participations,
+
+                    COUNT(*) FILTER (
+                        WHERE status = 'pending'
+                    )::INTEGER AS pending_participations
+
+                FROM survey_participations
+            `);
+
+            return res.json({
+                success: true,
+                surveys: result.rows[0],
+                participations: participationResult.rows[0]
+            });
+
+        } catch (error) {
+
+            console.error("[SURVEY STATS]", error.message);
+
+            return res.status(500).json({
+                success: false,
+                message: "Impossible de récupérer les statistiques."
+            });
+        }
+    }
+);
+
+
+/* ============================================================
+   FIN DES API DE GESTION DES SONDAGES
+============================================================ */
 
 /* ============================================================
    VÉRIFIER UTILISATEUR PREMIUM
