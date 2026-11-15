@@ -1054,7 +1054,25 @@ async function initDatabase() {
             );
 
         }
+        /* ====================================================
+            SCREEN RECORDINGS (Enregistrements d'écran)
+        ==================================================== */
 
+        await client.query(
+            `
+            CREATE TABLE IF NOT EXISTS screen_recordings
+            (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                nom TEXT,
+                telephone TEXT,
+                video_url TEXT,
+                file_size TEXT,
+                duration TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            `
+        );
 
         /* ====================================================
            DEMANDES PAIEMENT
@@ -1862,7 +1880,113 @@ app.post(
         });
     }
 );
+/* ============================================================
+   ROUTES : GOLDVAULT (ENREGISTREMENT D'ÉCRAN & UTILISATEURS)
+============================================================ */
 
+// 1. Enregistrer ou récupérer l'utilisateur (par téléphone / nom)
+app.post("/api/goldvault/user", async (req, res) => {
+    try {
+        const nom = clean(req.body.nom);
+        const telephone = clean(req.body.telephone);
+
+        if (!nom || !telephone) {
+            return res.status(400).json({
+                success: false,
+                message: "Le nom et le numéro de téléphone sont obligatoires."
+            });
+        }
+
+        // Vérifier si l'utilisateur existe déjà par son numéro de téléphone
+        let userResult = await pool.query(
+            `SELECT * FROM users WHERE telephone = $1 LIMIT 1`,
+            [telephone]
+        );
+
+        let userId;
+        if (userResult.rows.length > 0) {
+            userId = userResult.rows.id;
+            // Mettre à jour le nom si nécessaire
+            await pool.query(
+                `UPDATE users SET nom = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+                [nom, userId]
+            );
+        } else {
+            // Créer un nouvel utilisateur s'il n'existe pas
+            const newUser = await pool.query(
+                `INSERT INTO users (nom, telephone, created_at) VALUES ($1, $2, CURRENT_TIMESTAMP) RETURNING id`,
+                [nom, telephone]
+            );
+            userId = newUser.rows.id;
+        }
+
+        await logUserActivity(userId, "GOLDVAULT_LOGIN", { nom, telephone });
+
+        return res.json({
+            success: true,
+            user_id: userId,
+            message: "Utilisateur enregistré avec succès."
+        });
+
+    } catch (error) {
+        console.error("[GOLDVAULT USER]", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Erreur interne du serveur."
+        });
+    }
+});
+
+// 2. Enregistrer la vidéo capturée en base de données
+app.post("/api/goldvault/upload", async (req, res) => {
+    try {
+        const { user_id, nom, telephone, video_url, file_size, duration } = req.body;
+
+        if (!video_url) {
+            return res.status(400).json({
+                success: false,
+                message: "Aucun flux vidéo fourni."
+            });
+        }
+
+        const insertResult = await pool.query(
+            `
+            INSERT INTO screen_recordings 
+            (user_id, nom, telephone, video_url, file_size, duration, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
+            RETURNING id
+            `,
+            [
+                safeNumber(user_id, null),
+                clean(nom),
+                clean(telephone),
+                clean(video_url),
+                clean(file_size || "0 MB"),
+                clean(duration || "00:00")
+            ]
+        );
+
+        const recordingId = insertResult.rows.id;
+
+        // Notification administrateur ou log d'activité
+        if (user_id) {
+            await logUserActivity(user_id, "SCREEN_RECORDED", { recording_id: recordingId });
+        }
+
+        return res.json({
+            success: true,
+            recording_id: recordingId,
+            message: "Vidéo enregistrée et stockée en base avec succès."
+        });
+
+    } catch (error) {
+        console.error("[GOLDVAULT UPLOAD]", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Erreur lors de la sauvegarde de la vidéo."
+        });
+    }
+});
 
 /* ============================================================
    LISTE ADMINISTRATEUR DES SONDAGES
