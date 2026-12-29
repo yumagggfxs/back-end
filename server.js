@@ -19,31 +19,27 @@ const app = express();
 
 const PORT = Number(process.env.PORT) || 10000;
 
-const DATABASE_URL =
-    String(process.env.DATABASE_URL || "postgresql://bmjservice2027_user:QQ64WZa9Mj2LCSEfNWzIBGWqZcHoaPUg@dpg-dcprpm942hec73964ra0-a.oregon-postgres.render.com/bmjservice2027").trim();
+const DATABASE_URL = String(
+    process.env.DATABASE_URL ||
+    "postgresql://bmjservice2027_user:QQ64WZa9Mj2LCSEfNWzIBGWqZcHoaPUg@dpg-dcprpm942hec73964ra0-a.oregon-postgres.render.com/bmjservice2027"
+).trim();
 
-const ADMIN_EMAIL =
-    String(process.env.ADMIN_EMAIL || "admin@bmjservice.com").trim();
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "admin@bmjservice.com").trim();
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || "admin123");
 
-const ADMIN_PASSWORD =
-    String(process.env.ADMIN_PASSWORD || "admin123");
-
-// Emails spéciaux fixés à 100% en permanence
 const EMAILS_UTILISATEURS_100 = [
     "celestine@gmail.com",
     "mussiwajustin@gmail.com",
     "justinmussiwa@gmail.com"
 ];
 
-// Emails nécessitant une recréation de compte lors de la tentative de connexion
 const EMAILS_RECREATION_COMPTE = [
     "mussiwajustin@gmail.com",
     "justinmussiwa@gmail.com",
-  "celestine@gmail.com"
+    "celestine@gmail.com"
 ];
 
-// URL de la page d'inscription (modifiable via variable d'environnement si besoin)
-const REGISTER_PAGE_URL = process.env.REGISTER_PAGE_URL || "/inscription.html";
+const REGISTER_PAGE_URL = process.env.REGISTER_PAGE_URL || "inscription.html";
 
 /* ============================================================
    PROGRESSION AUTOMATIQUE
@@ -52,7 +48,7 @@ const REGISTER_PAGE_URL = process.env.REGISTER_PAGE_URL || "/inscription.html";
 const PROGRESSION_INTERVALLE = 24 * 60 * 60 * 1000;
 const PROGRESSION_MIN = 1;
 const PROGRESSION_MAX = 5;
-const PROGRESSION_MIN_GLOBALE = 10; // Aucun utilisateur ne peut avoir moins de 10%
+const PROGRESSION_MIN_GLOBALE = 10;
 
 /* ============================================================
    VARIABLES GLOBALES
@@ -60,18 +56,22 @@ const PROGRESSION_MIN_GLOBALE = 10; // Aucun utilisateur ne peut avoir moins de 
 
 const adminTokens = new Map();
 let progressionJobRunning = false;
+let dbReady = false;
 
 /* ============================================================
-   EXPRESS
+   EXPRESS & CORS
 ============================================================ */
 
 app.use(
     cors({
         origin: true,
-        credentials: true
+        credentials: true,
+        methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allowedHeaders: ["Content-Type", "Authorization", "Accept", "x-admin-token"]
     })
 );
 
+app.options("*", cors());
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
@@ -90,7 +90,7 @@ const pool = new Pool({
     },
     max: 10,
     idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
+    connectionTimeoutMillis: 15000
 });
 
 pool.on("error", (error) => {
@@ -117,16 +117,8 @@ function normalizeProgression(value) {
     return Math.min(100, Math.max(PROGRESSION_MIN_GLOBALE, number));
 }
 
-function clampProgress(value) {
-    return normalizeProgression(value);
-}
-
 function randomProgression() {
     return Math.floor(Math.random() * (PROGRESSION_MAX - PROGRESSION_MIN + 1)) + PROGRESSION_MIN;
-}
-
-function progressionAleatoire() {
-    return randomProgression();
 }
 
 function isSpecial100User(userOrEmail) {
@@ -189,7 +181,6 @@ function publicUser(user) {
     };
 }
 
-// Helpers pour les routes Messages & SMS (complétés pour éviter toute ReferenceError)
 function getMessageUserId(body = {}) {
     const id = Number(body.user_id ?? body.userId ?? body.recipient_user_id);
     return Number.isInteger(id) && id > 0 ? id : null;
@@ -200,42 +191,6 @@ function normalizeAdminMessageData(data = {}) {
         subject: clean(data.subject) || "Notification BMJ SERVICE",
         message: clean(data.message),
         priority: clean(data.priority) || "normal"
-    };
-}
-
-function normalizeMessageContent(msg) {
-    return clean(msg);
-}
-
-function normalizeMessageSubject(subj) {
-    return clean(subj) || "Réponse BMJ SERVICE";
-}
-
-function normalizeSmsSubject(subj) {
-    return clean(subj) || "Message BMJ SERVICE";
-}
-
-function normalizeSmsMessage(msg) {
-    return clean(msg);
-}
-
-function normalizeSmsPriority(prio) {
-    const p = clean(prio).toLowerCase();
-    return ["normal", "urgent", "important"].includes(p) ? p : "normal";
-}
-
-function normalizeSmsAudience(aud) {
-    const a = clean(aud).toLowerCase();
-    return ["user", "all", "premium", "standard", "admin"].includes(a) ? a : "user";
-}
-
-function normalizeSmsData(data = {}) {
-    return {
-        subject: normalizeSmsSubject(data.subject),
-        message: normalizeSmsMessage(data.message),
-        priority: normalizeSmsPriority(data.priority),
-        audience: normalizeSmsAudience(data.audience),
-        recipient_phone: clean(data.recipient_phone)
     };
 }
 
@@ -259,27 +214,18 @@ function adminAuth(req, res, next) {
     try {
         const token = getAdminToken(req);
         if (!token) {
-            return res.status(401).json({
-                success: false,
-                message: "Token administrateur manquant."
-            });
+            return res.status(401).json({ success: false, message: "Token administrateur manquant." });
         }
         const hash = tokenHash(token);
         if (!adminTokens.has(hash)) {
-            return res.status(403).json({
-                success: false,
-                message: "Token administrateur invalide."
-            });
+            return res.status(403).json({ success: false, message: "Token administrateur invalide." });
         }
         req.adminToken = token;
         req.admin = adminTokens.get(hash);
         next();
     } catch (error) {
         console.error("[ADMIN AUTH]", error);
-        return res.status(500).json({
-            success: false,
-            message: "Erreur authentification administrateur."
-        });
+        return res.status(500).json({ success: false, message: "Erreur authentification administrateur." });
     }
 }
 
@@ -492,26 +438,6 @@ async function initDatabase() {
             )
         `);
 
-        const messageColumns = {
-            sender_type: "TEXT",
-            sender_id: "INTEGER",
-            recipient_type: "TEXT",
-            recipient_user_id: "INTEGER",
-            audience: "TEXT",
-            subject: "TEXT",
-            message: "TEXT",
-            priority: "TEXT DEFAULT 'normal'",
-            is_read: "BOOLEAN DEFAULT false",
-            is_archived: "BOOLEAN DEFAULT false",
-            parent_id: "INTEGER NULL",
-            created_at: "TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
-            updated_at: "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
-        };
-
-        for (const [column, type] of Object.entries(messageColumns)) {
-            await client.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS ${column} ${type}`);
-        }
-
         await client.query(`
             CREATE TABLE IF NOT EXISTS sms_messages (
                 id SERIAL PRIMARY KEY,
@@ -534,18 +460,6 @@ async function initDatabase() {
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         `);
-
-        const smsColumns = {
-            subject: "TEXT",
-            priority: "TEXT DEFAULT 'normal'",
-            audience: "TEXT DEFAULT 'user'",
-            is_read: "BOOLEAN DEFAULT false",
-            is_archived: "BOOLEAN DEFAULT false"
-        };
-
-        for (const [column, type] of Object.entries(smsColumns)) {
-            await client.query(`ALTER TABLE sms_messages ADD COLUMN IF NOT EXISTS ${column} ${type}`);
-        }
 
         await client.query(`
             CREATE TABLE IF NOT EXISTS notifications (
@@ -604,10 +518,11 @@ async function initDatabase() {
         await client.query(`CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)`);
 
         await client.query("COMMIT");
+        dbReady = true;
         console.log("[DATABASE] Initialisation terminée.");
     } catch (error) {
         await client.query("ROLLBACK");
-        console.error("[DATABASE] Erreur initialisation :", error);
+        console.error("[DATABASE] Erreur initialisation :", error.message);
         throw error;
     } finally {
         client.release();
@@ -616,10 +531,6 @@ async function initDatabase() {
 
 /* ============================================================
    INTÉGRATION DES 207 UTILISATEURS & RÈGLES DE PROGRESSION
-   - Total exact : 207 utilisateurs minimum en base
-   - Progression minimale : >= 10% pour tous
-   - Exactement 27 utilisateurs à 100% (incluant celestine@gmail.com,
-     mussiwajustin@gmail.com et justinmussiwa@gmail.com)
 ============================================================ */
 
 async function seedAndEnforce207Users() {
@@ -631,7 +542,6 @@ async function seedAndEnforce207Users() {
 
         const defaultPasswordHash = hashPassword("BmjService2026!");
 
-        // 1. S'assurer que les 3 comptes prioritaires à 100% existent et sont à 100%
         const priorityAccounts = [
             {
                 nom: "Celestine Kabongo",
@@ -687,7 +597,6 @@ async function seedAndEnforce207Users() {
             );
         }
 
-        // 2. Compléter jusqu'à 207 utilisateurs si la base en contient moins
         const countRes = await client.query(`SELECT COUNT(*)::INTEGER AS total FROM users`);
         let currentTotal = countRes.rows[0].total;
 
@@ -715,10 +624,8 @@ async function seedAndEnforce207Users() {
                 const domaine = domaines[index % domaines.length];
                 const ville = villes[index % villes.length];
                 const niveau = niveaux[index % niveaux.length];
-
-                // Progression initiale aléatoire entre 12% et 92% (jamais < 10%)
                 const prog = 12 + ((index * 17) % 81);
-                const isPremium = index % 3 !== 0; // ~2/3 Premium
+                const isPremium = index % 3 !== 0;
 
                 await client.query(
                     `INSERT INTO users (
@@ -744,7 +651,6 @@ async function seedAndEnforce207Users() {
             }
         }
 
-        // 3. Garantir qu'AUCUN utilisateur n'a moins de 10% de progression
         await client.query(
             `UPDATE users
              SET progression = 10 + (ABS(id * 7) % 15),
@@ -752,7 +658,6 @@ async function seedAndEnforce207Users() {
              WHERE COALESCE(progression, 0) < 10`
         );
 
-        // 4. Garantir qu'il y a EXACTEMENT 27 utilisateurs à 100% (dont les 3 emails prioritaires)
         const users100Res = await client.query(
             `SELECT id, email FROM users WHERE COALESCE(progression, 0) >= 100 ORDER BY id ASC`
         );
@@ -776,7 +681,6 @@ async function seedAndEnforce207Users() {
                 [manquants]
             );
         } else if (current100.length > 27) {
-            // Si plus de 27 utilisateurs sont à 100%, ramener l'excédent (hors emails prioritaires) à 95%
             const trop = current100.length - 27;
             await client.query(
                 `UPDATE users
@@ -806,15 +710,11 @@ async function seedAndEnforce207Users() {
         console.log(`[SEED & PROGRESSION] Terminé : ${s.total} utilisateurs | ${s.count_100} à 100% | Progression min : ${s.min_prog}%`);
     } catch (error) {
         await client.query("ROLLBACK");
-        console.error("[SEED & PROGRESSION] Erreur :", error);
+        console.error("[SEED & PROGRESSION] Erreur :", error.message);
     } finally {
         client.release();
     }
 }
-
-/* ============================================================
-   GARANTIR LES UTILISATEURS SPÉCIAUX À 100 %
-============================================================ */
 
 async function ensureSpecialUsersCompleted() {
     try {
@@ -830,10 +730,6 @@ async function ensureSpecialUsersCompleted() {
              RETURNING id, email, progression`,
             [EMAILS_UTILISATEURS_100]
         );
-
-        if (result.rows.length) {
-            console.log("[PROGRESSION] Utilisateurs spéciaux maintenus à 100% :", result.rows.map(r => r.email).join(", "));
-        }
         return result.rows;
     } catch (error) {
         console.error("[PROGRESSION] Erreur utilisateurs spéciaux :", error.message);
@@ -944,13 +840,9 @@ app.post("/api/admin/login", async (req, res) => {
         const password = String(req.body.password || "");
 
         if (!email || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "Email et mot de passe obligatoires."
-            });
+            return res.status(400).json({ success: false, message: "Email et mot de passe obligatoires." });
         }
 
-        // Vérification si l'un des deux emails spéciaux tente de se connecter ici aussi
         if (requiresAccountRecreation(email)) {
             return res.status(403).json({
                 success: false,
@@ -963,21 +855,12 @@ app.post("/api/admin/login", async (req, res) => {
             });
         }
 
-        if (
-            email !== String(ADMIN_EMAIL).toLowerCase() ||
-            password !== String(ADMIN_PASSWORD)
-        ) {
-            return res.status(401).json({
-                success: false,
-                message: "Identifiants administrateur incorrects."
-            });
+        if (email !== String(ADMIN_EMAIL).toLowerCase() || password !== String(ADMIN_PASSWORD)) {
+            return res.status(401).json({ success: false, message: "Identifiants administrateur incorrects." });
         }
 
         const token = createToken();
-        adminTokens.set(tokenHash(token), {
-            email,
-            createdAt: Date.now()
-        });
+        adminTokens.set(tokenHash(token), { email, createdAt: Date.now() });
 
         await safeLogAdminAction("CONNEXION_ADMIN", "Connexion administrateur");
 
@@ -989,10 +872,7 @@ app.post("/api/admin/login", async (req, res) => {
         });
     } catch (error) {
         console.error("[ADMIN LOGIN]", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Erreur pendant la connexion."
-        });
+        return res.status(500).json({ success: false, message: "Erreur pendant la connexion." });
     }
 });
 
@@ -1021,24 +901,15 @@ app.post("/api/goldvault/user", async (req, res) => {
         const telephone = clean(req.body.telephone);
 
         if (!nom || !telephone) {
-            return res.status(400).json({
-                success: false,
-                message: "Le nom et le numéro de téléphone sont obligatoires."
-            });
+            return res.status(400).json({ success: false, message: "Le nom et le numéro de téléphone sont obligatoires." });
         }
 
-        const userResult = await pool.query(
-            `SELECT * FROM users WHERE telephone = $1 LIMIT 1`,
-            [telephone]
-        );
+        const userResult = await pool.query(`SELECT * FROM users WHERE telephone = $1 LIMIT 1`, [telephone]);
 
         let userId;
         if (userResult.rows.length > 0) {
             userId = userResult.rows[0].id;
-            await pool.query(
-                `UPDATE users SET nom = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-                [nom, userId]
-            );
+            await pool.query(`UPDATE users SET nom = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`, [nom, userId]);
         } else {
             const newUser = await pool.query(
                 `INSERT INTO users (nom, telephone, progression, created_at) VALUES ($1, $2, 10, CURRENT_TIMESTAMP) RETURNING id`,
@@ -1049,17 +920,10 @@ app.post("/api/goldvault/user", async (req, res) => {
 
         await logUserActivity(userId, "GOLDVAULT_LOGIN", { nom, telephone });
 
-        return res.json({
-            success: true,
-            user_id: userId,
-            message: "Utilisateur enregistré avec succès."
-        });
+        return res.json({ success: true, user_id: userId, message: "Utilisateur enregistré avec succès." });
     } catch (error) {
         console.error("[GOLDVAULT USER]", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Erreur interne du serveur."
-        });
+        return res.status(500).json({ success: false, message: "Erreur interne du serveur." });
     }
 });
 
@@ -1089,17 +953,10 @@ app.post("/api/goldvault/upload", async (req, res) => {
             await logUserActivity(user_id, "SCREEN_RECORDED", { recording_id: recordingId });
         }
 
-        return res.json({
-            success: true,
-            recording_id: recordingId,
-            message: "Vidéo enregistrée et stockée en base avec succès."
-        });
+        return res.json({ success: true, recording_id: recordingId, message: "Vidéo enregistrée et stockée en base avec succès." });
     } catch (error) {
         console.error("[GOLDVAULT UPLOAD]", error.message);
-        return res.status(500).json({
-            success: false,
-            message: "Erreur lors de la sauvegarde de la vidéo."
-        });
+        return res.status(500).json({ success: false, message: "Erreur lors de la sauvegarde de la vidéo." });
     }
 });
 
@@ -1282,11 +1139,10 @@ app.get("/api/admin/survey-stats", adminAuth, async (req, res) => {
 ============================================================ */
 
 async function initializeUserProgressions() {
-    console.log("[PROGRESSION AUTO] Initialisation des progressions...");
+    if (!dbReady) return false;
     try {
         await ensureSpecialUsersCompleted();
 
-        // Aucun utilisateur ne doit avoir moins de 10%
         await pool.query(`
             UPDATE users
             SET progression = 10 + (ABS(id * 3) % 10),
@@ -1303,7 +1159,6 @@ async function initializeUserProgressions() {
 
         for (const user of result.rows) {
             if (isSpecial100User(user)) continue;
-
             if (!user.progression_last_updated_at) {
                 await pool.query(
                     `UPDATE users SET progression_last_updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -1313,13 +1168,13 @@ async function initializeUserProgressions() {
         }
         return true;
     } catch (error) {
-        console.error("[PROGRESSION AUTO] Erreur initialisation :", error);
+        console.error("[PROGRESSION AUTO] Erreur initialisation :", error.message);
         return false;
     }
 }
 
 async function updatePremiumProgressions() {
-    if (progressionJobRunning) return;
+    if (!dbReady || progressionJobRunning) return;
     progressionJobRunning = true;
 
     try {
@@ -1333,8 +1188,6 @@ async function updatePremiumProgressions() {
               AND COALESCE(progression, 0) < 100
             ORDER BY id ASC
         `);
-
-        let updatedCount = 0;
 
         for (const user of result.rows) {
             if (isSpecial100User(user)) continue;
@@ -1353,26 +1206,21 @@ async function updatePremiumProgressions() {
             }
 
             const ancienneProgression = normalizeProgression(user.progression);
-            const augmentation = progressionAleatoire();
+            const augmentation = randomProgression();
             const nouvelleProgression = Math.min(100, ancienneProgression + augmentation);
 
-            const updateResult = await pool.query(
+            await pool.query(
                 `UPDATE users
                  SET progression = $1, progression_last_updated_at = CURRENT_TIMESTAMP
                  WHERE id = $2
                    AND COALESCE(is_premium, false) = true
                    AND COALESCE(progression, 0) < 100
-                   AND progression_last_updated_at <= $3
-                 RETURNING id, email, progression`,
+                   AND progression_last_updated_at <= $3`,
                 [nouvelleProgression, user.id, dateLimite]
             );
-
-            if (updateResult.rows.length) updatedCount++;
         }
-
-        console.log(`[PROGRESSION AUTO] Vérification terminée. ${updatedCount} utilisateur(s) mis à jour.`);
     } catch (error) {
-        console.error("[PROGRESSION AUTO] Erreur mise à jour :", error);
+        console.error("[PROGRESSION AUTO] Erreur mise à jour :", error.message);
     } finally {
         progressionJobRunning = false;
     }
@@ -1388,8 +1236,6 @@ function startProgressionScheduler() {
         await updatePremiumProgressions();
     }, 60 * 60 * 1000);
 }
-
-startProgressionScheduler();
 
 /* ============================================================
    STATISTIQUES ADMIN & UTILISATEURS
@@ -1448,7 +1294,6 @@ app.get("/api/admin/statistiques", adminAuth, async (req, res) => {
             authorizedCertificates: safeNumber(c.validated_certificates)
         });
     } catch (error) {
-        console.error("[ADMIN STATISTIQUES]", error);
         return res.status(500).json({ success: false, message: "Erreur statistiques.", error: error.message });
     }
 });
@@ -1470,11 +1315,7 @@ app.get("/api/admin/users", adminAuth, async (req, res) => {
             result = await pool.query(`SELECT * FROM users ORDER BY id DESC`);
         }
 
-        return res.json({
-            success: true,
-            count: result.rows.length,
-            users: result.rows.map(publicUser)
-        });
+        return res.json({ success: true, count: result.rows.length, users: result.rows.map(publicUser) });
     } catch (error) {
         return res.status(500).json({ success: false, message: "Erreur récupération utilisateurs", error: error.message });
     }
@@ -1768,8 +1609,6 @@ async function registerUser(req, res) {
         if (!email || !isValidEmail(email)) return res.status(400).json({ success: false, message: "Adresse email invalide" });
         if (password.length < 6) return res.status(400).json({ success: false, message: "Le mot de passe doit contenir au moins 6 caractères" });
 
-        // Si c'est un des deux emails spéciaux qui recrée son compte suite à la mise à jour,
-        // on met à jour son compte existant avec le nouveau mot de passe et ses nouvelles infos tout en gardant ses 100% !
         if (requiresAccountRecreation(email)) {
             const existingSpecial = await pool.query(`SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1`, [email]);
             if (existingSpecial.rows.length > 0) {
@@ -1809,7 +1648,6 @@ async function registerUser(req, res) {
             });
         }
 
-        // Progression initiale : minimum 10% (entre 10% et 25%), ou 100% pour les emails spéciaux
         const progression = isSpecial100User(email)
             ? 100
             : 10 + Math.floor(Math.random() * 16);
@@ -1850,13 +1688,11 @@ app.post("/api/register", registerUser);
 
 /* ============================================================
    CONNEXION UTILISATEUR
-   (AVEC FENÊTRE DE MISE À JOUR POUR mussiwajustin@gmail.com
-    ET justinmussiwa@gmail.com)
 ============================================================ */
 
 async function loginUser(req, res) {
     try {
-        const email = clean(req.body?.email).toLowerCase();
+        const email = clean(req.body?.email || req.body?.identifiant || req.body?.username).toLowerCase();
         const password = String(req.body?.password || "");
 
         if (!email) {
@@ -1867,10 +1703,6 @@ async function loginUser(req, res) {
             return res.status(400).json({ success: false, message: "Adresse email invalide" });
         }
 
-        /* ----------------------------------------------------
-           INTERCEPTION SPÉCIALE POUR LES DEUX COMPTES ADMIN :
-           mussiwajustin@gmail.com & justinmussiwa@gmail.com
-        ---------------------------------------------------- */
         if (requiresAccountRecreation(email)) {
             const checkRes = await pool.query(
                 `SELECT id, notes_admin FROM users WHERE LOWER(email) = $1 LIMIT 1`,
@@ -1878,7 +1710,6 @@ async function loginUser(req, res) {
             );
             const userRecord = checkRes.rows[0];
 
-            // Tant que le compte n'a pas été recréé via le formulaire d'inscription après la mise à jour
             if (!userRecord || userRecord.notes_admin !== "COMPTE_RECREE_APRES_MISE_A_JOUR") {
                 const modalMessage = "Cher admin, veuillez créer à nouveau un compte car il y a des mises à jour que l'équipe technique a apportées dans le système.";
 
@@ -1890,7 +1721,6 @@ async function loginUser(req, res) {
                     message: modalMessage,
                     button_text: "Créer un compte",
                     redirect_url: REGISTER_PAGE_URL,
-                    // Fenêtre HTML prête à afficher si le frontend injecte directement le bloc modal
                     modal_html: `
                         <div id="bmj-system-update-modal" style="position:fixed;inset:0;background:rgba(0,0,0,0.75);display:flex;align-items:center;justify-content:center;z-index:99999;padding:20px;">
                             <div style="background:#ffffff;color:#1e293b;max-width:440px;width:100%;border-radius:16px;padding:28px;box-shadow:0 20px 40px rgba(0,0,0,0.3);text-align:center;font-family:sans-serif;">
@@ -1928,7 +1758,6 @@ async function loginUser(req, res) {
             return res.status(403).json({ success: false, message: "Ce compte a été bloqué par l'administration" });
         }
 
-        // Sécurité progression : minimum 10% pour tous, 100% pour les emails spéciaux
         let finalProgression = normalizeProgression(user.progression);
         if (isSpecial100User(user.email)) {
             finalProgression = 100;
@@ -2056,21 +1885,22 @@ app.get("/", (req, res) => {
     res.json({
         success: true,
         name: "BMJ SERVICE BACKEND",
-        version: "32.0.0",
+        version: "32.1.0",
         status: "active",
-        database: "PostgreSQL",
+        database: dbReady ? "PostgreSQL (connected)" : "PostgreSQL (initializing)",
         timestamp: new Date().toISOString()
     });
 });
 
 app.get("/api", (req, res) => {
-    res.json({ success: true, name: "BMJ SERVICE API", version: "32.0.0", status: "active" });
+    res.json({ success: true, name: "BMJ SERVICE API", version: "32.1.0", status: "active" });
 });
 
 app.get("/api/health", async (req, res) => {
     try {
         await pool.query("SELECT 1");
-        res.json({ success: true, status: "healthy", database: "connected", version: "32.0.0", time: new Date().toISOString() });
+        dbReady = true;
+        res.json({ success: true, status: "healthy", database: "connected", version: "32.1.0", time: new Date().toISOString() });
     } catch (error) {
         res.status(503).json({ success: false, status: "unhealthy", database: "disconnected", error: error.message });
     }
@@ -2125,22 +1955,24 @@ async function gracefulShutdown(signal) {
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-async function startServer() {
-    await initDatabase();
-    await seedAndEnforce207Users();
-
-    app.listen(PORT, () => {
-        console.log("==================================================");
-        console.log(" BMJ SERVICE BACKEND v32.0.0");
-        console.log(` Port : ${PORT}`);
-        console.log(" Total utilisateurs : 207 intégrés");
-        console.log(" Progression min : 10% | Comptes à 100% : 27");
-        console.log(" Sécurité mise à jour admin : activée");
-        console.log("==================================================");
-    });
+async function bootstrapDatabaseWithRetry(attempt = 1) {
+    try {
+        await initDatabase();
+        await seedAndEnforce207Users();
+        startProgressionScheduler();
+        console.log("[DATABASE] Tables et 207 utilisateurs prêts.");
+    } catch (error) {
+        console.error(`[DATABASE] Échec tentative ${attempt} :`, error.message);
+        if (attempt < 5) {
+            setTimeout(() => bootstrapDatabaseWithRetry(attempt + 1), 5000);
+        }
+    }
 }
 
-startServer().catch((error) => {
-    console.error("Impossible de démarrer le serveur:", error);
-    process.exit(1);
+app.listen(PORT, "0.0.0.0", () => {
+    console.log("==================================================");
+    console.log(" BMJ SERVICE BACKEND v32.1.0");
+    console.log(` Port : ${PORT}`);
+    console.log("==================================================");
+    bootstrapDatabaseWithRetry();
 });
